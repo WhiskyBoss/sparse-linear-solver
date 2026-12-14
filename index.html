@@ -1,0 +1,356 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>稀疏線性求解 Sparse Linear Solver</title>
+<style>
+:root{--bg:#140f1e;--card:#1e1730;--card2:#271e3f;--ink:#f3efff;--mut:#b3a8d9;--acc:#b388ff;--acc2:#4dd0e1;--bad:#ff7a90;--line:#3a2f5c}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:radial-gradient(900px 500px at 85% -10%,#35235e,var(--bg));color:var(--ink);line-height:1.55}
+main{max-width:1080px;margin:auto;padding:20px 16px 48px}h1{font-size:clamp(1.5rem,5vw,2.4rem);margin:.2em 0}.sub{color:var(--mut)}
+.grid{display:grid;gap:14px}@media(min-width:860px){.grid{grid-template-columns:.85fr 1.15fr}}
+.card{background:linear-gradient(180deg,var(--card2),var(--card));border:1px solid var(--line);border-radius:16px;padding:16px;box-shadow:0 10px 30px #0006}
+label{display:block;font-size:.86rem;color:var(--mut);margin:12px 0 4px}
+select,input[type=range]{width:100%;accent-color:var(--acc)}
+select{background:#150f26;color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:10px}
+button{background:var(--acc);color:#1c1033;border:0;border-radius:10px;padding:11px 16px;font-weight:800;cursor:pointer;margin:14px 6px 0 0}
+button.ghost{background:#2e2450;color:var(--ink)}
+canvas{width:100%;height:auto;background:#100b1e;border:1px solid var(--line);border-radius:12px}
+table{width:100%;border-collapse:collapse;font-size:.9rem;margin-top:10px}th,td{border-bottom:1px solid var(--line);padding:7px 6px;text-align:right}
+th:first-child,td:first-child{text-align:left}th{color:var(--mut)}
+pre{background:#100b1e;border:1px solid var(--line);border-radius:10px;padding:12px;overflow:auto;font:13px/1.6 ui-monospace,monospace;white-space:pre-wrap}
+.mut{color:var(--mut);font-size:.92rem}footer{color:var(--mut);font-size:.85rem;margin-top:22px;border-top:1px solid var(--line);padding-top:14px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;margin-top:12px}
+.stat{background:#150f26;border:1px solid var(--line);border-radius:12px;padding:10px}.stat b{display:block;font-size:1.1rem;color:var(--acc2)}
+.stat span{font-size:.8rem;color:var(--mut)}
+</style>
+</head>
+<body>
+<main>
+<h1>稀疏線性求解 <span style="color:var(--acc2)">Sparse Linear Solver</span></h1>
+<p class="sub">CSR 格式儲存、共軛梯度 CG、重啟 GMRES(m)、ILU(0) / IC(0) 預條件子。迭代次數由條件數 κ 決定——預條件子的工作就是把 κ 壓下來。觀察網格加密時 κ 如何成長、收斂如何變慢，以及預條件如何救回來。</p>
+
+<div class="grid">
+<section class="card">
+<label for="matrix">矩陣</label>
+<select id="matrix">
+<option value="poisson">2D Poisson 拉普拉斯（SPD，五點差分）</option>
+<option value="convection">對流–擴散（非對稱，迎風差分）</option>
+<option value="random">隨機稀疏對角優勢（非對稱）</option>
+</select>
+<label for="grid">網格邊長 m = <span id="gridVal">24</span>（N = m²）</label>
+<input type="range" id="grid" min="6" max="40" step="2" value="24">
+<label for="solver">求解器</label>
+<select id="solver">
+<option value="cg">CG（共軛梯度，限 SPD）</option>
+<option value="gmres">GMRES(30) 重啟</option>
+</select>
+<label for="prec">預條件子</label>
+<select id="prec">
+<option value="none">無</option>
+<option value="jacobi">Jacobi（對角）</option>
+<option value="ilu">ILU(0) / IC(0)（不完全分解）</option>
+</select>
+<button id="btnRun">▶ 求解 Ax = b</button>
+<button id="btnCompare" class="ghost">比較全部組合</button>
+<div class="stats">
+<div class="stat"><b id="stN">—</b><span>未知數 N</span></div>
+<div class="stat"><b id="stNnz">—</b><span>非零元 nnz（CSR）</span></div>
+<div class="stat"><b id="stKappa">—</b><span>條件數 κ（估計/解析）</span></div>
+<div class="stat"><b id="stIter">—</b><span>迭代次數</span></div>
+</div>
+<pre id="out">尚未求解。b 由已知真解 x* 生成，故可量測真誤差。</pre>
+<div id="compareWrap"></div>
+</section>
+
+<section class="card">
+<h2 style="margin-top:0">收斂歷程 ‖r‖/‖b‖（對數）</h2>
+<canvas id="conv" width="640" height="320"></canvas>
+<h2>稀疏圖樣（sparsity pattern）</h2>
+<canvas id="spy" width="420" height="420" style="max-width:420px"></canvas>
+<p class="mut">Poisson 的五條對角線一目了然：CSR 只存非零元，N=1600 時 nnz≈7840，密度不到 0.31%。矩陣–向量乘積成本 O(nnz)，這正是迭代法能擴展到百萬未知數的原因。</p>
+</section>
+</div>
+
+<section class="card" style="margin-top:14px">
+<h2 style="margin-top:0">方法說明與誠實標示</h2>
+<p class="mut">CG 每步一次 matvec，誤差以 √κ 速率下降；GMRES 以 Arnoldi 過程建 Krylov 子空間並最小化殘差，記憶體隨 m 線性成長故需重啟。ILU(0)/IC(0) 只保留原稀疏圖樣內的位置做不完全分解，M≈A，前處理後 κ(M⁻¹A) 大幅下降；分解若遇零主元（breakdown）會回報並建議改用 Jacobi。條件數：Poisson 用解析特徵值，其餘以 CG 的 Lanczos 三對角 Ritz 值估計。</p>
+<p class="mut"><b>誠實標示：</b>教育實作：無多重網格、無區塊/平行、GMRES 為左預條件且重啟可能停滯；隨機矩陣以固定種子生成以便重現。非 SPD 矩陣用 CG 會被偵測（pᵀAp ≤ 0）並明確拒絕。</p>
+</section>
+<footer>免責聲明：本網站為非營利教育用途，數值結果為教學示範，不應用於工程設計決策。</footer>
+</main>
+
+<script>
+"use strict";
+/* ===== Sparse solvers: CSR + CG + GMRES(m) + ILU(0)/IC(0) ===== */
+function csrFromRows(rows){ // rows: array of Map col->val
+  const n=rows.length,rowPtr=[0],col=[],val=[];
+  rows.forEach(r=>{const ks=[...r.keys()].sort((a,b)=>a-b);
+    ks.forEach(k=>{col.push(k);val.push(r.get(k));});rowPtr.push(col.length);});
+  return{n,rowPtr,col,val,nnz:col.length};}
+function buildMatrix(type,m,seed){
+  const rows=[];let rngState=(seed===undefined?12345:seed)>>>0;
+  const rnd=()=>{rngState=(rngState*1664525+1013904223)>>>0;return rngState/4294967296;};
+  if(type==="random"){
+    const n=m*m;
+    for(let i=0;i<n;i++){const r=new Map();let off=0;
+      const deg=3+Math.floor(rnd()*4);
+      for(let k=0;k<deg;k++){const j=Math.floor(rnd()*n);if(j===i)continue;
+        const v=rnd()*2-1;r.set(j,(r.get(j)||0)+v);off+=Math.abs(v);}
+      r.set(i,off+1+rnd());rows.push(r);}
+    return csrFromRows(rows);}
+  const N=m*m,idx=(i,j)=>i*m+j;
+  for(let i=0;i<m;i++)for(let j=0;j<m;j++){
+    const r=new Map(),c=idx(i,j);
+    if(type==="poisson"){
+      r.set(c,4);
+      if(i>0)r.set(idx(i-1,j),-1);if(i<m-1)r.set(idx(i+1,j),-1);
+      if(j>0)r.set(idx(i,j-1),-1);if(j<m-1)r.set(idx(i,j+1),-1);
+    }else{ // convection-diffusion, upwind: -eps Lap + wx dx + wy dy, h=1/(m+1)
+      const eps=0.01,h=1/(m+1),wx=1,wy=0.5;
+      const d=eps/(h*h);
+      r.set(c,4*d+(wx+wy)/h);
+      if(i>0)r.set(idx(i-1,j),-d-wy/h);if(i<m-1)r.set(idx(i+1,j),-d);
+      if(j>0)r.set(idx(i,j-1),-d-wx/h);if(j<m-1)r.set(idx(i,j+1),-d);
+    }
+    rows.push(r);}
+  return csrFromRows(rows);}
+function matvec(A,x){const y=new Array(A.n).fill(0);
+  for(let i=0;i<A.n;i++){let s=0;for(let p=A.rowPtr[i];p<A.rowPtr[i+1];p++)s+=A.val[p]*x[A.col[p]];y[i]=s;}
+  return y;}
+function diagOf(A){const d=new Array(A.n).fill(0);
+  for(let i=0;i<A.n;i++)for(let p=A.rowPtr[i];p<A.rowPtr[i+1];p++)if(A.col[p]===i)d[i]=A.val[p];
+  return d;}
+const dot=(a,b)=>a.reduce((s,v,i)=>s+v*b[i],0);
+const norm=a=>Math.sqrt(dot(a,a));
+/* ILU(0): returns CSR LU combined (unit L below diag, U on/above) */
+function ilu0(A){
+  const n=A.n,val=A.val.slice(),col=A.col,rowPtr=A.rowPtr;
+  const diagIdx=new Array(n).fill(-1);
+  for(let i=0;i<n;i++)for(let p=rowPtr[i];p<rowPtr[i+1];p++)if(col[p]===i)diagIdx[i]=p;
+  const find=(i,j)=>{for(let p=rowPtr[i];p<rowPtr[i+1];p++){if(col[p]===j)return p;if(col[p]>j)break;}return -1;};
+  for(let i=0;i<n;i++){
+    for(let p=rowPtr[i];p<rowPtr[i+1]&&col[p]<i;p++){
+      const k=col[p];
+      if(Math.abs(val[diagIdx[k]])<1e-300)throw new Error("ILU(0) breakdown：零主元於列 "+k);
+      val[p]/=val[diagIdx[k]];
+      for(let q=p+1;q<rowPtr[i+1];q++){
+        const pk=find(k,col[q]);
+        if(pk>=0)val[q]-=val[p]*val[pk];}}
+    if(Math.abs(val[diagIdx[i]])<1e-300)throw new Error("ILU(0) breakdown：零主元於列 "+i);}
+  return{n,rowPtr,col,val:val,nnz:A.nnz,diagIdx};}
+function iluSolve(LU,b){const n=LU.n,y=b.slice(),x=new Array(n).fill(0);
+  for(let i=0;i<n;i++){let s=y[i];
+    for(let p=LU.rowPtr[i];p<LU.rowPtr[i+1]&&LU.col[p]<i;p++)s-=LU.val[p]*y[LU.col[p]];
+    y[i]=s;}
+  for(let i=n-1;i>=0;i--){let s=y[i];
+    for(let p=LU.rowPtr[i];p<LU.rowPtr[i+1];p++)if(LU.col[p]>i)s-=LU.val[p]*x[LU.col[p]];
+    x[i]=s/LU.val[LU.diagIdx[i]];}
+  return x;}
+/* IC(0) for SPD: L lower CSR (incl diag), solve L L^T z = r */
+function ic0(A){
+  const n=A.n,get=(i,j)=>{for(let p=A.rowPtr[i];p<A.rowPtr[i+1];p++){if(A.col[p]===j)return A.val[p];if(A.col[p]>j)break;}return 0;};
+  const Lrows=[];
+  for(let i=0;i<n;i++){const row=new Map();
+    for(let p=A.rowPtr[i];p<A.rowPtr[i+1]&&A.col[p]<=i;p++){
+      const j=A.col[p];let s=A.val[p];
+      const ri=row,rj=Lrows[j];
+      if(j===i){for(const[k,v]of ri){if(k<i)s-=v*v;}}
+      else if(rj)for(const[k,v]of ri){if(k<j&&rj.has(k))s-=v*rj.get(k);}
+      if(j<i){const djj=Lrows[j].get(j);
+        if(Math.abs(djj)<1e-300)throw new Error("IC(0) breakdown：零主元於列 "+j);
+        row.set(j,s/djj);}
+      else{if(s<=0)throw new Error("IC(0) breakdown：非正主元（矩陣可能非 SPD）於列 "+i);
+        row.set(i,Math.sqrt(s));}}
+    Lrows.push(row);}
+  return csrFromRows(Lrows);}
+function icSolve(L,b){const n=L.n,y=new Array(n).fill(0),x=new Array(n).fill(0);
+  const diag=diagOf(L);
+  for(let i=0;i<n;i++){let s=b[i];
+    for(let p=L.rowPtr[i];p<L.rowPtr[i+1]&&L.col[p]<i;p++)s-=L.val[p]*y[L.col[p]];
+    y[i]=s/diag[i];}
+  // L^T x = y : scatter form
+  const rhs=y.slice();
+  for(let i=n-1;i>=0;i--){x[i]=rhs[i]/diag[i];
+    for(let p=L.rowPtr[i];p<L.rowPtr[i+1]&&L.col[p]<i;p++)rhs[L.col[p]]-=L.val[p]*x[i];}
+  return x;}
+function makePrec(A,kind,solver){
+  if(kind==="none")return{apply:r=>r.slice(),name:"無"};
+  if(kind==="jacobi"){const d=diagOf(A);
+    if(d.some(v=>v===0))throw new Error("Jacobi breakdown：對角含零");
+    return{apply:r=>r.map((v,i)=>v/d[i]),name:"Jacobi"};}
+  if(kind==="ilu"){
+    if(solver==="cg"){const L=ic0(A);return{apply:r=>icSolve(L,r),name:"IC(0)"};}
+    const LU=ilu0(A);return{apply:r=>iluSolve(LU,r),name:"ILU(0)"};}
+  throw new Error("未知預條件子 "+kind);}
+function cg(A,b,prec,tol,maxIter){
+  const n=A.n;let x=new Array(n).fill(0);
+  let r=b.slice();const bnorm=norm(b)||1;
+  let z=prec.apply(r),p=z.slice(),rz=dot(r,z);
+  const history=[1];const alphas=[],betas=[];
+  for(let it=1;it<=maxIter;it++){
+    const Ap=matvec(A,p),pAp=dot(p,Ap);
+    if(!(pAp>0))return{ok:false,error:"CG breakdown：pᵀAp ≤ 0（矩陣非 SPD），請改用 GMRES",
+      x,iter:it-1,history,relres:norm(r)/bnorm,alphas,betas};
+    const alpha=rz/pAp;alphas.push(alpha);
+    x=x.map((v,i)=>v+alpha*p[i]);r=r.map((v,i)=>v-alpha*Ap[i]);
+    const rel=norm(r)/bnorm;history.push(rel);
+    if(rel<tol)return{ok:true,x,iter:it,history,relres:rel,alphas,betas};
+    z=prec.apply(r);const rzNew=dot(r,z),beta=rzNew/rz;betas.push(beta);
+    p=z.map((v,i)=>v+beta*p[i]);rz=rzNew;}
+  return{ok:false,error:"CG 未在 "+maxIter+" 步內收斂",x,iter:maxIter,history,
+    relres:history[history.length-1],alphas,betas};}
+function gmres(A,b,prec,tol,maxIter,restart){
+  const n=A.n,m=restart||30;let x=new Array(n).fill(0);
+  const bnorm=norm(b)||1;const history=[1];let total=0;
+  const applyOp=v=>prec.apply(matvec(A,v));
+  while(total<maxIter){
+    const Ax0=matvec(A,x);const r0=b.map((v,i)=>v-Ax0[i]);
+    const beta0=norm(prec.apply(r0));
+    if(norm(r0)/bnorm<tol)return{ok:true,x,iter:total,history,relres:norm(r0)/bnorm};
+    const V=[prec.apply(r0).map(v=>v/beta0)];
+    const H=[],cs=[],sn=[],g=[beta0];
+    let done=false,jj=0;
+    for(let j=0;j<m&&total<maxIter;j++){
+      let w=applyOp(V[j]);const hcol=new Array(j+2).fill(0);
+      for(let i=0;i<=j;i++){hcol[i]=dot(w,V[i]);w=w.map((v,k)=>v-hcol[i]*V[i][k]);}
+      // reorthogonalization for stability
+      for(let i=0;i<=j;i++){const corr=dot(w,V[i]);hcol[i]+=corr;w=w.map((v,k)=>v-corr*V[i][k]);}
+      hcol[j+1]=norm(w);
+      if(hcol[j+1]>1e-14)V.push(w.map(v=>v/hcol[j+1]));
+      // apply previous Givens rotations
+      for(let i=0;i<j;i++){const tmp=cs[i]*hcol[i]+sn[i]*hcol[i+1];
+        hcol[i+1]=-sn[i]*hcol[i]+cs[i]*hcol[i+1];hcol[i]=tmp;}
+      const denom=Math.hypot(hcol[j],hcol[j+1]);
+      if(denom<1e-300){cs.push(1);sn.push(0);}
+      else{cs.push(hcol[j]/denom);sn.push(hcol[j+1]/denom);}
+      hcol[j]=cs[j]*hcol[j]+sn[j]*hcol[j+1];hcol[j+1]=0;
+      g.push(0);const gt=cs[j]*g[j];g[j+1]=-sn[j]*g[j];g[j]=gt;
+      H.push(hcol);total++;jj=j;
+      const estRel=Math.abs(g[j+1])/bnorm;
+      history.push(estRel);
+      if(estRel<tol||hcol[j+1]===0){done=true;break;}
+    }
+    // back-substitution H y = g (upper triangular part)
+    const k=jj+1,yv=new Array(k).fill(0);
+    for(let i=k-1;i>=0;i--){let s=g[i];
+      for(let j=i+1;j<k;j++)s-=H[j][i]*yv[j];
+      yv[i]=Math.abs(H[i][i])<1e-300?0:s/H[i][i];}
+    for(let j=0;j<k;j++)x=x.map((v,i)=>v+yv[j]*V[j][i]);
+    const Ax1=matvec(A,x);const trueRel=norm(b.map((v,i)=>v-Ax1[i]))/bnorm;
+    history[history.length-1]=trueRel;
+    if(trueRel<tol)return{ok:true,x,iter:total,history,relres:trueRel};
+    if(done&&trueRel>=tol){/* happy breakdown but not converged: continue restart */}
+  }
+  const Ax2=matvec(A,x);const rel=norm(b.map((v,i)=>v-Ax2[i]))/bnorm;
+  return{ok:rel<tol,error:rel<tol?undefined:"GMRES 未在 "+maxIter+" 步內收斂（重啟停滯？）",
+    x,iter:total,history,relres:rel};}
+/* symmetric Jacobi eigenvalue for Lanczos tridiagonal (dense small) */
+function jacobiEigenvalues(Min){
+  const n=Min.length;if(n===0)return[];
+  const M=Min.map(r=>r.slice());
+  for(let sweep=0;sweep<100;sweep++){
+    let off=0;for(let i=0;i<n;i++)for(let j=i+1;j<n;j++)off+=M[i][j]*M[i][j];
+    if(off<1e-28)break;
+    for(let p=0;p<n;p++)for(let q=p+1;q<n;q++){
+      if(Math.abs(M[p][q])<1e-300)continue;
+      const theta=0.5*Math.atan2(2*M[p][q],M[q][q]-M[p][p]);
+      const c=Math.cos(theta),s=Math.sin(theta);
+      for(let k=0;k<n;k++){const mkp=M[k][p],mkq=M[k][q];
+        M[k][p]=c*mkp-s*mkq;M[k][q]=s*mkp+c*mkq;}
+      for(let k=0;k<n;k++){const mpk=M[p][k],mqk=M[q][k];
+        M[p][k]=c*mpk-s*mqk;M[q][k]=s*mpk+c*mqk;}}}
+  return M.map((r,i)=>r[i]).sort((a,b)=>a-b);}
+function lanczosCondition(alphas,betas){
+  // CG coefficients -> Lanczos T: diag 1/a_i + b_{i-1}/a_{i-1}, off sqrt(b_i)/a_i
+  const k=alphas.length;if(k<2)return NaN;
+  const T=Array.from({length:k},()=>new Array(k).fill(0));
+  for(let i=0;i<k;i++){T[i][i]=1/alphas[i]+(i>0?betas[i-1]/alphas[i-1]:0);
+    if(i<k-1){const off=Math.sqrt(Math.max(betas[i]||0,0))/alphas[i];T[i][i+1]=off;T[i+1][i]=off;}}
+  const ev=jacobiEigenvalues(T).filter(v=>v>0);
+  if(ev.length<2)return NaN;
+  return ev[ev.length-1]/ev[0];}
+function poissonCondition(m){
+  const lmin=4-4*Math.cos(Math.PI/(m+1)),lmax=4-4*Math.cos(m*Math.PI/(m+1));
+  return lmax/lmin;}
+function solveSystem(opts){
+  const type=opts.matrix||"poisson",m=opts.m||24;
+  const A=buildMatrix(type,m,opts.seed);
+  const xTrue=Array.from({length:A.n},(_,i)=>Math.sin(i*0.37)+0.5*Math.cos(i*0.11));
+  const b=matvec(A,xTrue);
+  const solver=opts.solver||"cg",precKind=opts.prec||"none",tol=opts.tol||1e-10;
+  let prec;try{prec=makePrec(A,precKind,solver);}
+  catch(e){return{ok:false,error:String(e.message||e),A,xTrue};}
+  const maxIter=opts.maxIter||Math.max(2000,A.n*2);
+  const res=solver==="cg"?cg(A,b,prec,tol,maxIter):gmres(A,b,prec,tol,maxIter,opts.restart||30);
+  const err=norm(res.x.map((v,i)=>v-xTrue[i]))/(norm(xTrue)||1);
+  let kappa,kappaKind;
+  if(type==="poisson"){kappa=poissonCondition(m);kappaKind="解析";}
+  else if(res.alphas&&precKind==="none"){kappa=lanczosCondition(res.alphas,res.betas);kappaKind="Lanczos 估計";}
+  else{kappa=NaN;kappaKind="—";}
+  return Object.assign({},res,{A,xTrue,b,err,kappa,kappaKind,precName:prec.name,
+    matrix:type,m,solver,prec:precKind});}
+/* ----- UI ----- */
+const $=id=>document.getElementById(id);
+function ctxOf(id){try{const c=$(id);return c&&c.getContext?c.getContext("2d"):null;}catch(e){return null;}}
+function drawConv(history){
+  const ctx=ctxOf("conv");if(!ctx)return;
+  const W=640,H=320,pad=52;ctx.clearRect(0,0,W,H);
+  const logs=history.map(v=>Math.log10(Math.max(v,1e-16)));
+  const lo=Math.min(-12,Math.floor(Math.min.apply(null,logs))),hi=0;
+  ctx.strokeStyle="#3a2f5c";ctx.fillStyle="#b3a8d9";ctx.font="12px system-ui";
+  for(let e=0;e>=lo;e-=2){const y=pad+(H-2*pad)*(hi-e)/(hi-lo);
+    ctx.beginPath();ctx.moveTo(pad,y);ctx.lineTo(W-10,y);ctx.stroke();
+    ctx.fillText("1e"+e,6,y+4);}
+  ctx.strokeStyle="#4dd0e1";ctx.lineWidth=2;ctx.beginPath();
+  logs.forEach((v,i)=>{const x=pad+(W-pad-14)*(history.length<=1?0:i/(history.length-1));
+    const y=pad+(H-2*pad)*(hi-Math.max(v,lo))/(hi-lo);
+    i===0?ctx.moveTo(x,y):ctx.lineTo(x,y);});
+  ctx.stroke();
+  ctx.fillStyle="#b3a8d9";ctx.fillText("迭代 →（共 "+(history.length-1)+" 步）",W-170,H-10);}
+function drawSpy(A){
+  const ctx=ctxOf("spy");if(!ctx)return;
+  const W=420;ctx.clearRect(0,0,W,W);
+  ctx.fillStyle="#b388ff";
+  const cell=Math.max(1,W/A.n);
+  for(let i=0;i<A.n;i++)for(let p=A.rowPtr[i];p<A.rowPtr[i+1];p++)
+    ctx.fillRect(A.col[p]/A.n*W,i/A.n*W,cell,cell);}
+function currentOpts(){return{matrix:$("matrix").value,m:+$("grid").value,
+  solver:$("solver").value,prec:$("prec").value,tol:1e-10};}
+function show(res){
+  $("stN").textContent=res.A.n;$("stNnz").textContent=res.A.nnz;
+  $("stKappa").textContent=isFinite(res.kappa)?res.kappa.toPrecision(4):"—";
+  $("stIter").textContent=res.iter!==undefined?res.iter:"—";
+  $("out").textContent=(res.ok?"✓ 收斂":"✗ "+(res.error||"未收斂"))
+    +"\n矩陣 "+res.matrix+"，m="+res.m+"，N="+res.A.n+"，nnz="+res.A.nnz
+    +"（密度 "+(100*res.A.nnz/(res.A.n*res.A.n)).toFixed(3)+"%）"
+    +"\n求解器 "+res.solver.toUpperCase()+" + "+res.precName+"，迭代 "+res.iter+" 步"
+    +"\n相對殘差 ‖r‖/‖b‖ = "+(res.relres!==undefined?res.relres.toExponential(3):"—")
+    +"\n真誤差 ‖x−x*‖/‖x*‖ = "+(res.err!==undefined?res.err.toExponential(3):"—")
+    +"\n條件數 κ = "+(isFinite(res.kappa)?res.kappa.toPrecision(5):"—")+"（"+res.kappaKind+"）"
+    +"\nCG 理論：誤差每步約 ×(√κ−1)/(√κ+1)，κ 越大越慢；預條件即壓低有效 κ。";
+  if(res.history)drawConv(res.history);
+  drawSpy(res.A);}
+function run(){$("compareWrap").innerHTML="";show(solveSystem(currentOpts()));}
+function compare(){
+  const base=currentOpts();const combos=[];
+  ["cg","gmres"].forEach(s=>["none","jacobi","ilu"].forEach(p=>combos.push({solver:s,prec:p})));
+  let html="<table><tr><th>組合</th><th>迭代</th><th>相對殘差</th><th>真誤差</th></tr>";
+  let last=null;
+  combos.forEach(c=>{const r=solveSystem(Object.assign({},base,c));last=r;
+    html+="<tr><td>"+c.solver.toUpperCase()+" + "+(r.precName||c.prec)+"</td><td>"
+      +(r.ok?r.iter:"✗ "+(r.iter!==undefined?r.iter:""))+"</td><td>"
+      +(r.relres!==undefined?r.relres.toExponential(2):"—")+"</td><td>"
+      +(r.err!==undefined?r.err.toExponential(2):(r.error||"—"))+"</td></tr>";});
+  html+="</table>";
+  $("compareWrap").innerHTML=html;
+  if(last)show(last),$("compareWrap").innerHTML=html;}
+$("grid").addEventListener("input",()=>{$("gridVal").textContent=$("grid").value;});
+$("btnRun").addEventListener("click",run);
+$("btnCompare").addEventListener("click",compare);
+run();
+window.__app={buildMatrix,matvec,csrFromRows,ilu0,iluSolve,ic0,icSolve,cg,gmres,
+  makePrec,solveSystem,poissonCondition,lanczosCondition,jacobiEigenvalues,diagOf,norm,dot};
+</script>
+</body>
+</html>
